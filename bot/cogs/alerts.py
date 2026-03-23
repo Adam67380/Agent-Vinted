@@ -10,7 +10,7 @@ from discord.ext import commands, tasks
 import lbc
 
 from config import ALERT_CHANNEL_ID, ALERT_INTERVAL
-from cogs.search import TECH_CATEGORIES, SORT_OPTIONS, build_ad_embed, geocode_city
+from cogs.search import ALL_CATEGORIES, SORT_OPTIONS, OWNER_OPTIONS, build_ad_embed, geocode_city, category_autocomplete
 
 ALERTS_FILE = os.path.join(os.path.dirname(__file__), '..', 'alerts.json')
 
@@ -61,7 +61,7 @@ class AlertsCog(commands.Cog):
 
     async def _check_alert(self, alert: dict, channel: discord.TextChannel):
         """Vérifie une alerte et envoie les nouvelles annonces."""
-        category = TECH_CATEGORIES.get(alert.get("category", "Toute l'électronique"), lbc.Category.ELECTRONIQUE)
+        category = ALL_CATEGORIES.get(alert.get("category", "Toutes catégories"), lbc.Category.TOUTES_CATEGORIES)
 
         kwargs = {}
         if alert.get("prix_min") is not None or alert.get("prix_max") is not None:
@@ -77,6 +77,11 @@ class AlertsCog(commands.Cog):
             )
             locations = [city_obj]
 
+        owner_type = None
+        vendeur = alert.get("vendeur", "Tous")
+        if vendeur != "Tous":
+            owner_type = OWNER_OPTIONS.get(vendeur)
+
         result = self.client.search(
             text=alert["query"],
             category=category,
@@ -84,6 +89,8 @@ class AlertsCog(commands.Cog):
             limit=10,
             limit_alu=0,
             ad_type=lbc.AdType.OFFER,
+            owner_type=owner_type,
+            shippable=True if alert.get("livraison") else None,
             locations=locations,
             **kwargs,
         )
@@ -97,14 +104,20 @@ class AlertsCog(commands.Cog):
         if not new_ads:
             return
 
-        # Mettre à jour les IDs vus (garder les 200 derniers pour éviter un fichier trop gros)
+        # Mettre à jour les IDs vus (garder les 200 derniers)
         new_seen = seen_ids | {ad.id for ad in new_ads}
         alert["seen_ids"] = list(new_seen)[-200:]
 
+        # Prix moyen pour le deal scoring
+        prices = [ad.price for ad in result.ads if ad.price]
+        avg_price = sum(prices) / len(prices) if prices else None
+
         # Envoyer les notifications (max 5 par scan)
-        embeds = [build_ad_embed(ad) for ad in new_ads[:5]]
+        embeds = [build_ad_embed(ad, avg_price=avg_price) for ad in new_ads[:5]]
         user_mention = f"<@{alert['user_id']}>"
-        header = f"🔔 **Alerte: {alert['query']}** — {len(new_ads)} nouvelle(s) annonce(s) ! {user_mention}"
+        header = f"**Alerte: {alert['query']}** — {len(new_ads)} nouvelle(s) annonce(s) ! {user_mention}"
+        if alert.get("ville"):
+            header += f" | {alert['ville']}"
 
         await channel.send(content=header, embeds=embeds)
 
@@ -115,27 +128,32 @@ class AlertsCog(commands.Cog):
     @alert_group.command(name="add", description="Ajouter une alerte pour être notifié des nouvelles annonces")
     @app_commands.describe(
         query="Mots-clés (ex: RTX 4070, iPhone 15, PS5...)",
-        categorie="Catégorie tech",
+        categorie="Catégorie (tape pour filtrer)",
         prix_min="Prix minimum en euros",
         prix_max="Prix maximum en euros",
-        ville="Ville pour filtrer par localisation (ex: Paris, Lyon, Marseille...)",
-        rayon="Rayon de recherche autour de la ville en km (défaut: 30)",
+        ville="Ville pour filtrer par localisation",
+        rayon="Rayon de recherche en km (défaut: 30)",
+        vendeur="Type de vendeur (défaut: Tous)",
+        livraison="Uniquement les annonces avec livraison",
     )
+    @app_commands.autocomplete(categorie=category_autocomplete)
     @app_commands.choices(
-        categorie=[
+        vendeur=[
             app_commands.Choice(name=name, value=name)
-            for name in TECH_CATEGORIES
+            for name in OWNER_OPTIONS
         ],
     )
     async def alert_add(
         self,
         interaction: discord.Interaction,
         query: str,
-        categorie: str = "Toute l'électronique",
+        categorie: str = "Toutes catégories",
         prix_min: int = None,
         prix_max: int = None,
         ville: str = None,
         rayon: app_commands.Range[int, 1, 200] = 30,
+        vendeur: str = "Tous",
+        livraison: bool = False,
     ):
         alert = {
             "id": int(time.time() * 1000),
@@ -144,6 +162,8 @@ class AlertsCog(commands.Cog):
             "category": categorie,
             "prix_min": prix_min,
             "prix_max": prix_max,
+            "vendeur": vendeur,
+            "livraison": livraison,
             "seen_ids": [],
             "created_at": int(time.time()),
         }
@@ -161,17 +181,20 @@ class AlertsCog(commands.Cog):
         self.alerts.append(alert)
         save_alerts(self.alerts)
 
-        price_info = ""
+        # Résumé de l'alerte
+        infos = [f"**{query}**", f"Catégorie: {categorie}"]
         if prix_min or prix_max:
-            price_info = f" | Prix: {prix_min or 0}€ - {prix_max or '∞'}€"
-
-        location_info = ""
+            infos.append(f"Prix: {prix_min or 0}€ - {prix_max or '..'}€")
         if alert.get("ville"):
-            location_info = f"\n📍 {alert['ville']} ({rayon} km)"
+            infos.append(f"{alert['ville']} ({rayon} km)")
+        if vendeur != "Tous":
+            infos.append(f"Vendeur: {vendeur}")
+        if livraison:
+            infos.append("Livraison uniquement")
 
         embed = discord.Embed(
             title="Alerte créée",
-            description=f"**{query}**\nCatégorie: {categorie}{price_info}{location_info}",
+            description="\n".join(infos),
             color=0x2ECC71,
         )
         embed.set_footer(text=f"ID: {alert['id']} | Scan toutes les {ALERT_INTERVAL}s")
@@ -189,17 +212,19 @@ class AlertsCog(commands.Cog):
         embed = discord.Embed(title="Tes alertes actives", color=0x3498DB)
 
         for alert in user_alerts:
-            price_info = ""
+            parts = [alert.get('category', 'Toutes')]
             if alert.get("prix_min") or alert.get("prix_max"):
-                price_info = f" | {alert.get('prix_min', 0)}€ - {alert.get('prix_max', '∞')}€"
-
-            location_info = ""
+                parts.append(f"{alert.get('prix_min', 0)}€ - {alert.get('prix_max', '..')}€")
             if alert.get("ville"):
-                location_info = f" | 📍 {alert['ville']} ({alert.get('rayon', 30)} km)"
+                parts.append(f"{alert['ville']} ({alert.get('rayon', 30)} km)")
+            if alert.get("vendeur", "Tous") != "Tous":
+                parts.append(alert["vendeur"])
+            if alert.get("livraison"):
+                parts.append("Livraison")
 
             embed.add_field(
-                name=f"#{alert['id']}",
-                value=f"**{alert['query']}** — {alert.get('category', 'Électronique')}{price_info}{location_info}",
+                name=f"#{alert['id']} — {alert['query']}",
+                value=" | ".join(parts),
                 inline=False,
             )
 

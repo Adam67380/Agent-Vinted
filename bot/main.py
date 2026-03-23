@@ -16,6 +16,8 @@ async def on_ready():
     print(f"Bot connecté en tant que {bot.user}")
     await bot.load_extension("cogs.search")
     await bot.load_extension("cogs.alerts")
+    await bot.load_extension("cogs.stats")
+    await bot.load_extension("cogs.favorites")
     try:
         synced = await bot.tree.sync()
         print(f"{len(synced)} commande(s) synchronisée(s)")
