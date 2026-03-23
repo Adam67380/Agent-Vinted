@@ -10,7 +10,7 @@ from discord.ext import commands, tasks
 import lbc
 
 from config import ALERT_CHANNEL_ID, ALERT_INTERVAL
-from cogs.search import TECH_CATEGORIES, SORT_OPTIONS, build_ad_embed
+from cogs.search import TECH_CATEGORIES, SORT_OPTIONS, build_ad_embed, geocode_city
 
 ALERTS_FILE = os.path.join(os.path.dirname(__file__), '..', 'alerts.json')
 
@@ -67,6 +67,16 @@ class AlertsCog(commands.Cog):
         if alert.get("prix_min") is not None or alert.get("prix_max") is not None:
             kwargs["price"] = (alert.get("prix_min", 0), alert.get("prix_max", 999999))
 
+        locations = None
+        if alert.get("ville_lat") is not None and alert.get("ville_lng") is not None:
+            city_obj = lbc.City(
+                lat=alert["ville_lat"],
+                lng=alert["ville_lng"],
+                radius=alert.get("rayon", 30) * 1000,
+                city=alert.get("ville"),
+            )
+            locations = [city_obj]
+
         result = self.client.search(
             text=alert["query"],
             category=category,
@@ -74,6 +84,7 @@ class AlertsCog(commands.Cog):
             limit=10,
             limit_alu=0,
             ad_type=lbc.AdType.OFFER,
+            locations=locations,
             **kwargs,
         )
 
@@ -107,6 +118,8 @@ class AlertsCog(commands.Cog):
         categorie="Catégorie tech",
         prix_min="Prix minimum en euros",
         prix_max="Prix maximum en euros",
+        ville="Ville pour filtrer par localisation (ex: Paris, Lyon, Marseille...)",
+        rayon="Rayon de recherche autour de la ville en km (défaut: 30)",
     )
     @app_commands.choices(
         categorie=[
@@ -121,6 +134,8 @@ class AlertsCog(commands.Cog):
         categorie: str = "Toute l'électronique",
         prix_min: int = None,
         prix_max: int = None,
+        ville: str = None,
+        rayon: app_commands.Range[int, 1, 200] = 30,
     ):
         alert = {
             "id": int(time.time() * 1000),
@@ -133,6 +148,16 @@ class AlertsCog(commands.Cog):
             "created_at": int(time.time()),
         }
 
+        if ville:
+            city_obj = await geocode_city(ville)
+            if city_obj is None:
+                await interaction.response.send_message(f"Impossible de trouver la ville **{ville}**. Vérifie l'orthographe.")
+                return
+            alert["ville"] = city_obj.city
+            alert["ville_lat"] = city_obj.lat
+            alert["ville_lng"] = city_obj.lng
+            alert["rayon"] = rayon
+
         self.alerts.append(alert)
         save_alerts(self.alerts)
 
@@ -140,9 +165,13 @@ class AlertsCog(commands.Cog):
         if prix_min or prix_max:
             price_info = f" | Prix: {prix_min or 0}€ - {prix_max or '∞'}€"
 
+        location_info = ""
+        if alert.get("ville"):
+            location_info = f"\n📍 {alert['ville']} ({rayon} km)"
+
         embed = discord.Embed(
             title="Alerte créée",
-            description=f"**{query}**\nCatégorie: {categorie}{price_info}",
+            description=f"**{query}**\nCatégorie: {categorie}{price_info}{location_info}",
             color=0x2ECC71,
         )
         embed.set_footer(text=f"ID: {alert['id']} | Scan toutes les {ALERT_INTERVAL}s")
@@ -164,9 +193,13 @@ class AlertsCog(commands.Cog):
             if alert.get("prix_min") or alert.get("prix_max"):
                 price_info = f" | {alert.get('prix_min', 0)}€ - {alert.get('prix_max', '∞')}€"
 
+            location_info = ""
+            if alert.get("ville"):
+                location_info = f" | 📍 {alert['ville']} ({alert.get('rayon', 30)} km)"
+
             embed.add_field(
                 name=f"#{alert['id']}",
-                value=f"**{alert['query']}** — {alert.get('category', 'Électronique')}{price_info}",
+                value=f"**{alert['query']}** — {alert.get('category', 'Électronique')}{price_info}{location_info}",
                 inline=False,
             )
 

@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+import httpx
 
 import lbc
 
@@ -25,6 +26,26 @@ SORT_OPTIONS = {
     "Plus cher": lbc.Sort.EXPENSIVE,
     "Pertinence": lbc.Sort.RELEVANCE,
 }
+
+
+async def geocode_city(city_name: str) -> lbc.City | None:
+    """Géocode un nom de ville via l'API adresse.data.gouv.fr et retourne un objet lbc.City."""
+    try:
+        async with httpx.AsyncClient() as http:
+            resp = await http.get(
+                "https://api-adresse.data.gouv.fr/search/",
+                params={"q": city_name, "type": "municipality", "limit": 1},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("features"):
+                return None
+            coords = data["features"][0]["geometry"]["coordinates"]
+            label = data["features"][0]["properties"].get("city", city_name)
+            return lbc.City(lat=coords[1], lng=coords[0], city=label)
+    except Exception:
+        return None
 
 
 def build_ad_embed(ad: lbc.Ad) -> discord.Embed:
@@ -62,6 +83,8 @@ class SearchCog(commands.Cog):
         prix_max="Prix maximum en euros",
         tri="Trier par (défaut: Plus récent)",
         nombre="Nombre de résultats (1-10, défaut: 5)",
+        ville="Ville pour filtrer par localisation (ex: Paris, Lyon, Marseille...)",
+        rayon="Rayon de recherche autour de la ville en km (défaut: 30)",
     )
     @app_commands.choices(
         categorie=[
@@ -82,6 +105,8 @@ class SearchCog(commands.Cog):
         prix_max: int = None,
         tri: str = "Plus récent",
         nombre: app_commands.Range[int, 1, 10] = 5,
+        ville: str = None,
+        rayon: app_commands.Range[int, 1, 200] = 30,
     ):
         await interaction.response.defer()
 
@@ -92,6 +117,17 @@ class SearchCog(commands.Cog):
         if prix_min is not None or prix_max is not None:
             kwargs["price"] = (prix_min or 0, prix_max or 999999)
 
+        locations = None
+        city_label = None
+        if ville:
+            city_obj = await geocode_city(ville)
+            if city_obj is None:
+                await interaction.followup.send(f"Impossible de trouver la ville **{ville}**. Vérifie l'orthographe.")
+                return
+            city_obj.radius = rayon * 1000  # km → mètres
+            city_label = city_obj.city
+            locations = [city_obj]
+
         try:
             result = self.client.search(
                 text=query,
@@ -100,6 +136,7 @@ class SearchCog(commands.Cog):
                 limit=nombre,
                 limit_alu=0,
                 ad_type=lbc.AdType.OFFER,
+                locations=locations,
                 **kwargs,
             )
         except Exception as e:
@@ -115,6 +152,8 @@ class SearchCog(commands.Cog):
         header = f"**{query}** — {result.total or len(result.ads)} résultat(s) trouvé(s)"
         if prix_min or prix_max:
             header += f" | Prix: {prix_min or 0}€ - {prix_max or '∞'}€"
+        if city_label:
+            header += f" | 📍 {city_label} ({rayon} km)"
 
         await interaction.followup.send(content=header, embeds=embeds[:10])
 
