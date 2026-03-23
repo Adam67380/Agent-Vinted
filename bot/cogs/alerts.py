@@ -30,7 +30,7 @@ def save_alerts(alerts: list[dict]):
 class AlertsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.client = lbc.Client()
+        self.client = lbc.Client(request_verify=False)
         self.alerts = load_alerts()
         self.scanner.start()
 

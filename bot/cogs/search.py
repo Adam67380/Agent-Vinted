@@ -52,7 +52,7 @@ def build_ad_embed(ad: lbc.Ad) -> discord.Embed:
 class SearchCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
-        self.client = lbc.Client()
+        self.client = lbc.Client(request_verify=False)
 
     @app_commands.command(name="search", description="Rechercher des annonces tech sur Leboncoin")
     @app_commands.describe(
